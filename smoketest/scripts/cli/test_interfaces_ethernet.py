@@ -30,7 +30,6 @@ from base_vyostest_shim import VyOSUnitTestSHIM
 from vyos.configsession import ConfigSessionError
 from vyos.ethtool import Ethtool
 from vyos.netlink import coalesce
-from vyos.frrender import mgmt_daemon
 from vyos.ifconfig import Section
 from vyos.ifconfig.interface import Interface
 from vyos.utils.file import read_file
@@ -39,7 +38,6 @@ from vyos.utils.network import interface_exists
 from vyos.utils.network import is_intf_addr_assigned
 from vyos.utils.network import is_ipv6_link_local
 from vyos.utils.process import cmdl
-from vyos.utils.process import process_named_running
 from vyos.utils.process import popen
 
 class EthernetInterfaceTest(BasicInterfaceTest.TestCase):
@@ -66,6 +64,8 @@ class EthernetInterfaceTest(BasicInterfaceTest.TestCase):
             self.cli_delete(self._base_path + [interface])
             self.cli_set(self._base_path + [interface, 'duplex', 'auto'])
             self.cli_set(self._base_path + [interface, 'speed', 'auto'])
+        # left over when test_evpn_missing_nic fails halfway
+        self.cli_delete(self._base_path + [self.missing_ethernet])
 
         self.cli_commit()
 
@@ -88,8 +88,7 @@ class EthernetInterfaceTest(BasicInterfaceTest.TestCase):
             ]
             self.assertListEqual(tmp, [])
 
-        # check process health and continuity
-        self.assertEqual(self.mgmt_daemon_pid, process_named_running(mgmt_daemon))
+        self.verify_frr_daemon_pids()
 
     def test_offloading_rps(self):
         # enable RPS on all available CPUs, RPS works with a CPU bitmask,
@@ -365,6 +364,19 @@ class EthernetInterfaceTest(BasicInterfaceTest.TestCase):
         for interface in self._interfaces:
             frrconfig = self.getFRRconfig(f'interface {interface}', stop_section='^exit')
             self.assertIn(' evpn mh uplink', frrconfig)
+
+    def test_evpn_missing_nic(self):
+        # T9515: an interface whose NIC is missing fails its own node, so its
+        # EVPN configuration is not committed and must not reach FRR
+        interface = self.missing_ethernet
+        self.cli_set(self._base_path + [interface, 'evpn', 'uplink'])
+        with self.assertRaisesRegex(ConfigSessionError, f'Interface "{interface}" does not exist'):
+            self.cli_commit()
+
+        frrconfig = self.getFRRconfig(f'interface {interface}', stop_section='^exit')
+        self.assertNotIn('evpn mh', frrconfig)
+
+        self.cli_delete(self._base_path + [interface])
 
     def test_ethtool_offload_rx(self):
         for interface in self._interfaces:

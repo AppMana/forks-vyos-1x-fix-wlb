@@ -19,10 +19,13 @@
 # pylint: disable=broad-exception-caught
 
 import asyncio
+import hmac
 import json
 import copy
 import logging
+import os
 import traceback
+from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Union
 from typing import Callable
@@ -96,9 +99,13 @@ lock = Lock()
 asynclock = asyncio.Lock()
 
 def check_auth(key_list, key):
+    if not key_list or not key:
+        return None
+    key_bytes = key.encode('utf-8', 'surrogatepass')
     key_id = None
+    # Constant-time comparison; iterate over all keys without early exit
     for k in key_list:
-        if k['key'] == key:
+        if hmac.compare_digest(k['key'].encode('utf-8'), key_bytes):
             key_id = k['id']
     return key_id
 
@@ -356,9 +363,10 @@ def call_commit(s: SessionState):
 def call_commit_confirm(s: SessionState):
     env = s.session.get_session_env()
     env['IN_COMMIT_CONFIRM'] = 't'
+    env['COMMIT_CONFIRM_TIME'] = str(s.confirm_time)
     try:
-        s.session.commit()
         s.session.commit_confirm(minutes=s.confirm_time)
+        s.session.commit()
     except ConfigSessionError as e:
         s.session.discard()
         if s.debug:
@@ -367,6 +375,7 @@ def call_commit_confirm(s: SessionState):
             LOG.warning(f'ConfigSessionError: {e}')
     finally:
         del env['IN_COMMIT_CONFIRM']
+        del env['COMMIT_CONFIRM_TIME']
 
 
 def run_commit(s: SessionState):
@@ -380,15 +389,16 @@ def run_commit(s: SessionState):
 def run_commit_confirm(s: SessionState):
     env = s.session.get_session_env()
     env['IN_COMMIT_CONFIRM'] = 't'
+    env['COMMIT_CONFIRM_TIME'] = str(s.confirm_time)
     try:
-        out_c = s.session.commit()
-        out_cc = s.session.commit_confirm(minutes=s.confirm_time)
-        out = out_c + '\n' + out_cc
+        s.session.commit_confirm(minutes=s.confirm_time)
+        out = s.session.commit()
         return out, None
     except Exception as e:
         return None, e
     finally:
         del env['IN_COMMIT_CONFIRM']
+        del env['COMMIT_CONFIRM_TIME']
 
 
 def _execute_configure_op(
@@ -696,6 +706,17 @@ async def retrieve_background_operations(
     return success(result)
 
 
+config_file_tmp_dir = '/run/vyos-http-api'
+
+
+def _load_or_merge(session, data: ConfigFileModel, path):
+    match data.op:
+        case 'load':
+            session.migrate_and_load_config(path)
+        case 'merge':
+            session.merge_config(path, destructive=data.destructive)
+
+
 @router.post('/config-file')
 async def config_file_op(data: ConfigFileModel, background_tasks: BackgroundTasks):
     state = SessionState()
@@ -716,19 +737,19 @@ async def config_file_op(data: ConfigFileModel, background_tasks: BackgroundTask
 
             elif op in ('load', 'merge'):
                 if data.file:
-                    path = data.file
+                    _load_or_merge(session, data, data.file)
                 elif data.string:
-                    path = '/tmp/config.file'
-                    with open(path, 'w') as f:
+                    # The config may contain secrets, so write it to a private
+                    # temp file (0600, root-only dir) instead of a fixed /tmp path
+                    os.makedirs(config_file_tmp_dir, mode=0o700, exist_ok=True)
+                    with NamedTemporaryFile(
+                        'w', prefix='config-', dir=config_file_tmp_dir
+                    ) as f:
                         f.write(data.string)
+                        f.flush()
+                        _load_or_merge(session, data, f.name)
                 else:
                     return error(400, 'Missing required field "file | string"')
-
-                match op:
-                    case 'load':
-                        session.migrate_and_load_config(path)
-                    case 'merge':
-                        session.merge_config(path, destructive=data.destructive)
 
                 config = Config(session_env=env)
                 d = get_config_diff(config)

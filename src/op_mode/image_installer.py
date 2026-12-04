@@ -32,7 +32,6 @@ from os import readlink
 from os import getpid
 from os import getppid
 from os import sync
-from json import loads
 from json import dumps
 from typing import Union
 from urllib.parse import urlparse
@@ -42,12 +41,13 @@ from errno import ENOSPC
 from psutil import disk_partitions
 
 from vyos.base import Warning
+from vyos.config import Config
+from vyos.configsource import ConfigSourceString
 from vyos.configtree import ConfigTree
 from vyos.config_mgmt import unsaved_commits
 from vyos.defaults import base_dir
 from vyos.defaults import directories
 from vyos.defaults import activation_hint
-from vyos.defaults import KDUMP_DEFAULT_MEMORY_AUTO
 from vyos.flavor import get_image_serial_console
 from vyos.remote import download
 from vyos.system import disk
@@ -63,16 +63,18 @@ from vyos.utils.auth import EPasswdStrength
 from vyos.utils.auth import evaluate_strength
 from vyos.utils.auth import get_local_users
 from vyos.utils.auth import get_user_home_dir
-from vyos.utils.dict import dict_search
 from vyos.utils.io import ask_input
 from vyos.utils.io import ask_yes_no
 from vyos.utils.io import select_entry
+from vyos.utils.kernel import get_kernel_cmdline_options
 from vyos.utils.file import chmod_2775
 from vyos.utils.file import read_file
 from vyos.utils.file import write_file
 from vyos.utils.process import cmdl
 from vyos.utils.process import run
 from vyos.utils.process import rc_cmd
+from vyos.utils.system import get_secure_boot_state
+from vyos.utils.system import verify_secure_boot_signature
 from vyos.version import get_version_data
 
 # define text messages
@@ -89,6 +91,8 @@ MSG_ERR_MISSING_ARCHITECTURE: str = 'The new image version data does not specify
 MSG_ERR_MISSING_FLAVOR: str = 'The new image version data does not specify flavor, cannot check compatibility (is it a legacy release image?)'
 MSG_ERR_CORRUPT_CURRENT_IMAGE: str = 'Version data in the current image is malformed: missing flavor and/or architecture fields. Upgrade compatibility cannot be checked.'
 MSG_ERR_UNSUPPORTED_SIGNATURE_TYPE: str = 'Unsupported signature type, signature cannot be verified.'
+MSG_ERR_MISSING_KERNEL: str = 'The new image does not contain a Linux Kernel.'
+MSG_ERR_SECURE_BOOT_SIGNATURE: str = 'Secure Boot is enabled, but the Linux Kernel of the new image is not signed by an enrolled key. The new image would not boot.'
 MSG_INFO_INSTALL_WELCOME: str = 'Welcome to VyOS installation!\nThis command will install VyOS to your permanent storage.'
 MSG_INFO_INSTALL_EXIT: str = 'Exiting from VyOS installation'
 MSG_INFO_INSTALL_SUCCESS: str = 'The image installed successfully; please reboot now.'
@@ -523,89 +527,18 @@ def setup_grub(root_dir: str) -> None:
     render(grub_cfg_options, grub.TMPL_GRUB_OPTS, {})
 
 def get_cli_kernel_options(config_file: str) -> list:
-    config = ConfigTree(read_file(config_file))
-    config_dict = loads(config.to_json())
-    cmdline_options = []
+    # Read the config like conf-mode does (key mangling, recursive defaults)
+    # so the GRUB cmdline matches what system_option.py expects on first boot
+    config_text = read_file(config_file)
+    config = Config(config_source=ConfigSourceString(
+        running_config_text=config_text, session_config_text=config_text))
 
-    options = dict_search('system.option', config_dict)
-    if options is None:
-        return cmdline_options
-    kernel_options = options.get('kernel', {})
-
-    k_cpu_opts = kernel_options.get('cpu', {})
-    k_memory_opts = kernel_options.get('memory', {})
-
-    # XXX: This code path and if statements must be kept in sync with the Kernel
-    # option handling in system_options.py:generate(). This occurrence is used
-    # for having the appropriate options passed to GRUB after an image upgrade!
-    if 'disable-mitigations' in kernel_options:
-        cmdline_options.append('mitigations=off')
-    if 'disable-power-saving' in kernel_options:
-        cmdline_options.append('intel_idle.max_cstate=0 processor.max_cstate=1')
-    if 'amd-pstate-driver' in kernel_options:
-        mode = kernel_options['amd-pstate-driver']
-        cmdline_options.append(
-            f'initcall_blacklist=acpi_cpufreq_init amd_pstate={mode}')
-    if 'quiet' in kernel_options:
-        cmdline_options.append('quiet')
-
-    # Early reboot on kernel panic via kernel cmdline (must match system_option.py)
-    if dict_search('system.option.reboot-on-panic', config_dict) is not None:
-        cmdline_options.append('panic=60')
-
-    if 'disable-hpet' in kernel_options:
-        cmdline_options.append('hpet=disable')
-
-    if 'disable-mce' in kernel_options:
-        cmdline_options.append('mce=off')
-
-    if 'disable-softlockup' in kernel_options:
-        cmdline_options.append('nosoftlockup')
-
-    # CPU options
-    isol_cpus = k_cpu_opts.get('isolate-cpus')
-    if isol_cpus:
-        cmdline_options.append(f'isolcpus={isol_cpus}')
-
-    nohz_full = k_cpu_opts.get('nohz-full')
-    if nohz_full:
-        cmdline_options.append(f'nohz_full={nohz_full}')
-
-    rcu_nocbs = k_cpu_opts.get('rcu-no-cbs')
-    if rcu_nocbs:
-        cmdline_options.append(f'rcu_nocbs={rcu_nocbs}')
-
-    if 'disable-nmi-watchdog' in k_cpu_opts:
-        cmdline_options.append('nmi_watchdog=0')
-
-    # Memory options
-    if 'disable-numa-balancing' in k_memory_opts:
-        cmdline_options.append('numa_balancing=disable')
-
-    default_hp_size = k_memory_opts.get('default-hugepage-size')
-    if default_hp_size:
-        cmdline_options.append(f'default_hugepagesz={default_hp_size}')
-
-    hp_sizes = k_memory_opts.get('hugepage-size')
-    if hp_sizes:
-        for size, settings in hp_sizes.items():
-            cmdline_options.append(f'hugepagesz={size}')
-            count = settings.get('hugepage-count')
-            if count:
-                cmdline_options.append(f'hugepages={count}')
-
-    # Crash kernel memory reservation for the capture kernel
-    kdump_memory = options.get('kdump', {}).get('memory')
-    if kdump_memory:
-        if kdump_memory == 'auto':
-            # Tiered auto-sizing based on total system RAM
-            kdump_memory = KDUMP_DEFAULT_MEMORY_AUTO
-        else:
-            # Append suffix (megabytes) to right format
-            kdump_memory = f'{kdump_memory}M'
-        cmdline_options.append(f'crashkernel={kdump_memory}')
-
-    return cmdline_options
+    base = ['system', 'option']
+    options = config.get_config_dict(base, key_mangling=('-', '_'),
+                                     get_first_key=True,
+                                     with_recursive_defaults=True)
+    return get_kernel_cmdline_options(
+        options, kdump_enabled=config.exists(base + ['kdump']))
 
 def configure_authentication(config_file: str, password: str) -> None:
     """Write encrypted password to config file
@@ -954,6 +887,29 @@ def validate_compatibility(iso_path: str, force: bool = False) -> None:
         cleanup()
         exit(MSG_INFO_INSTALL_EXIT)
 
+def validate_secure_boot(iso_path: str, force: bool = False) -> None:
+    """Check that the Linux Kernel of the new image can be booted with Secure Boot
+
+    Args:
+        iso_path (str): a path to the mounted ISO image
+    """
+    kernel = Path(f'{iso_path}/live/vmlinuz')
+    if not kernel.is_file():
+        print(MSG_ERR_MISSING_KERNEL)
+        cleanup()
+        exit(MSG_INFO_INSTALL_EXIT)
+
+    if not get_secure_boot_state():
+        return
+
+    if not verify_secure_boot_signature(str(kernel)):
+        print(MSG_ERR_SECURE_BOOT_SIGNATURE)
+        if force:
+            Warning('Secure Boot signature check overridden by --force')
+            return
+        cleanup()
+        exit(MSG_INFO_INSTALL_EXIT)
+
 def install_image() -> None:
     """Install an image to a disk
     """
@@ -1292,6 +1248,9 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
             cleanup()
             exit('Image checksum verification failed.')
 
+        print('Validating Secure Boot signature')
+        validate_secure_boot(DIR_ISO_MOUNT, force=force)
+
         # mount rootfs (to get a system version)
         Path(DIR_ROOTFS_SRC).mkdir(mode=0o755, parents=True)
         disk.partition_mount(f'{DIR_ISO_MOUNT}/live/filesystem.squashfs',
@@ -1455,7 +1414,7 @@ def parse_arguments() -> Namespace:
         help='a path (HTTP or local file) to an image that needs to be installed'
     )
     parser.add_argument('--force', action='store_true',
-        help='Ignore flavor compatibility requirements.'
+        help='Ignore flavor compatibility and Secure Boot signature requirements.'
     )
     # parser.add_argument('--image_new_name', help='a new name for image')
     args: Namespace = parser.parse_args()

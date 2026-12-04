@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-#
 # Copyright VyOS maintainers and contributors <maintainers@vyos.io>
 #
 # This program is free software; you can redistribute it and/or modify
@@ -25,6 +23,7 @@ from ipaddress import IPv4Network
 from ipaddress import IPv6Address
 from ipaddress import IPv6Network
 from ipaddress import summarize_address_range
+from math import ceil
 from secrets import SystemRandom
 from shutil import rmtree
 
@@ -63,6 +62,7 @@ from vyos.utils.file import makedir
 from vyos.utils.file import read_file
 from vyos.utils.file import write_file
 from vyos.utils.kernel import check_kmod
+from vyos.utils.kernel import verify_kmod
 from vyos.utils.process import call
 from vyos.utils.permission import chown
 from vyos.utils.process import cmdl
@@ -79,6 +79,7 @@ group = 'openvpn'
 
 cfg_dir = '/run/openvpn'
 cfg_file = '/run/openvpn/{ifname}.conf'
+dco_module = 'ovpn'
 # Ciphers implemented by the in-tree "ovpn" Kernel module. Any other cipher
 # must be handled in userspace and thus rules out DCO.
 dco_ciphers = ['aes128gcm', 'aes192gcm', 'aes256gcm', 'chacha20poly1305']
@@ -114,6 +115,9 @@ dco_raw_ciphers = ['AES-128-GCM', 'AES-192-GCM', 'AES-256-GCM', 'CHACHA20-POLY13
 # plus UDP (8) plus the DCO data channel header (24: opcode and peer-id 4,
 # packet-id 4, AEAD tag 16) is 72 bytes, rounded down to the WireGuard default.
 dco_default_mtu = '1420'
+# site-to-site timeout without a CLI "failure-count", the one it had before
+# T9363 rendered interval * failure-count
+site_to_site_default_timeout = 60
 # Raw options that size the tunnel themselves. OpenVPN refuses "tun-mtu" next to
 # "link-mtu" (or its alias "udp-mtu"), so any of them rules out the one rendered
 # from "mtu".
@@ -249,6 +253,26 @@ def get_config(config=None):
         ):
             openvpn['tun_mtu'] = dco_default_mtu
 
+    interval = int(dict_search('keep_alive.interval', openvpn))
+    if (
+        openvpn.get('mode') == 'site-to-site'
+        and interval > 0
+        and not conf.exists(base + [ifname, 'keep-alive', 'failure-count'])
+    ):
+        # at least two intervals, or a single late ping restarts the tunnel
+        openvpn['keep_alive']['failure_count'] = str(
+            max(2, ceil(site_to_site_default_timeout / interval))
+        )
+
+    # Before tls-auth was rendered in site-to-site mode, a raw option was the
+    # only way to use the key. Left without a direction it is bidirectional,
+    # but OpenVPN keeps a direction rendered ahead of it - so render none.
+    if openvpn.get('mode') == 'site-to-site':
+        for option in dict_search('openvpn_option', openvpn) or []:
+            tmp = option.split()
+            if tmp and tmp[0].lstrip('-') == 'tls-auth':
+                openvpn['raw_tls_auth'] = True
+
     # Check vrf membership, to ensure firewall is updated
     if is_vrf_changed(conf, ifname):
         set_dependents('firewall', conf)
@@ -304,6 +328,8 @@ def unoffloadable_cipher(value):
 def verify_dco(openvpn):
     if dict_search('offload.dco', openvpn) is None:
         return
+
+    verify_kmod(dco_module)
 
     if openvpn['device_type'] != 'tun':
         raise ConfigError('DCO requires "device-type tun"')
@@ -436,8 +462,10 @@ def verify_pki(openvpn):
               it is required in server and client modes')
         else:
             if ('ca_certificate' not in tls) and ('peer_fingerprint' not in tls):
-                raise ConfigError('Either "tls ca-certificate" or "tls peer-fingerprint" is required\
-                  on openvpn interface {interface} in site-to-site mode')
+                raise ConfigError(
+                    'Either "tls ca-certificate" or "tls peer-fingerprint" is required '
+                    f'on openvpn interface {interface} in site-to-site mode'
+                )
 
         if 'ca_certificate' in tls:
             for ca_name in tls['ca_certificate']:
@@ -449,7 +477,7 @@ def verify_pki(openvpn):
                 if not verify_ca_chain(sorted_chain, pki['ca']):
                     raise ConfigError(f'CA certificates are not a valid chain')
 
-        if mode != 'client' and 'auth_key' not in tls:
+        if mode != 'client':
             if 'certificate' not in tls:
                 raise ConfigError(f'Missing "tls certificate" on openvpn interface {interface}')
 
@@ -1062,9 +1090,9 @@ def apply(openvpn):
 
     # dynamically load the DCO Kernel extension if requested. It is never
     # unloaded: like vxlan, geneve or l2tpv3 we leave the module in place
-    dco_module = 'ovpn'
     if 'module_load_dco' in openvpn:
-        check_kmod(dco_module)
+        # verify_kmod() is called in verify(), so verify=False
+        check_kmod(dco_module, verify=False)
 
     # Now bail out early if interface is disabled or got deleted
     if 'deleted' in openvpn or 'disable' in openvpn:
@@ -1102,16 +1130,31 @@ def apply(openvpn):
         if drop:
             VTunIf(interface).remove()
 
+    restart = not (openvpn.get('no_restart_crl') or openvpn.get('client_only_changed'))
+
+    # OpenVPN deletes a tun device it created itself on every restart, which
+    # makes update() below fail. Create a persistent one before the daemon
+    # starts, stopping the daemon first if it still owns a leftover device.
+    if restart:
+        try:
+            tmp = get_interface_config(interface)
+        except OSError:
+            # interface vanished in the meantime
+            tmp = None
+        if dict_search('linkinfo.info_data.persist', tmp) is not True:
+            call(f'systemctl stop openvpn@{interface}.service')
+
+    o = VTunIf(**openvpn)
+
     # No matching OpenVPN process running - maybe it got killed or none
     # existed - nevertheless, spawn new OpenVPN process
 
-    if not openvpn.get('no_restart_crl') and not openvpn.get('client_only_changed'):
+    if restart:
         action = 'reload-or-restart'
         if 'restart_required' in openvpn:
             action = 'restart'
         call(f'systemctl {action} openvpn@{interface}.service')
 
-    o = VTunIf(**openvpn)
     o.update(openvpn)
 
     # run the dependents

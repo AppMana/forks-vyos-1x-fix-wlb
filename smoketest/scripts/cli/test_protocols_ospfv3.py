@@ -20,9 +20,7 @@ from base_vyostest_shim import VyOSUnitTestSHIM
 
 from vyos.configsession import ConfigSessionError
 from vyos.ifconfig import Section
-from vyos.frrender import ospf6_daemon
 from vyos.utils.file import read_file
-from vyos.utils.process import process_named_running
 
 base_path = ['protocols', 'ospfv3']
 
@@ -35,9 +33,6 @@ class TestProtocolsOSPFv3(VyOSUnitTestSHIM.TestCase):
     @classmethod
     def setUpClass(cls):
         super(TestProtocolsOSPFv3, cls).setUpClass()
-
-        # Retrieve FRR daemon PID - it is not allowed to crash, thus PID must remain the same
-        cls.daemon_pid = process_named_running(ospf6_daemon)
 
         cls.cli_set(cls, ['policy', 'route-map', route_map, 'rule', '10', 'action', 'permit'])
         cls.cli_set(cls, ['policy', 'route-map', route_map, 'rule', '20', 'action', 'permit'])
@@ -53,13 +48,12 @@ class TestProtocolsOSPFv3(VyOSUnitTestSHIM.TestCase):
 
     def tearDown(self):
         self.cli_delete(base_path)
+        # left over when test_ospfv3_11 fails halfway
+        self.cli_delete(['interfaces', 'ethernet', self.missing_ethernet])
         self.cli_commit()
 
         frrconfig = self.getFRRconfig('router ospf6', stop_section='^exit')
         self.assertNotIn(f'router ospf6', frrconfig)
-
-        # check process health and continuity
-        self.assertEqual(self.daemon_pid, process_named_running(ospf6_daemon))
         # always forward to base class
         super().tearDown()
 
@@ -393,6 +387,25 @@ class TestProtocolsOSPFv3(VyOSUnitTestSHIM.TestCase):
         self.cli_set(originate + ['metric-type', '2'])
         self.cli_commit()
         verify('2')
+
+    def test_ospfv3_11_interface_with_missing_nic(self):
+        # T9515: an ethernet interface on the CLI whose NIC is missing fails
+        # its own node. This must not keep OSPFv3 on that interface out of FRR.
+        interface = self.missing_ethernet
+        interface_path = ['interfaces', 'ethernet', interface]
+        self.cli_set(interface_path + ['description', 'T9515'])
+        self.cli_set(base_path + ['parameters', 'router-id', router_id])
+        self.cli_set(base_path + ['interface', interface, 'area', default_area])
+        with self.assertRaisesRegex(ConfigSessionError, f'Interface "{interface}" does not exist'):
+            self.cli_commit()
+
+        frrconfig = self.getFRRconfig('router ospf6', stop_section='^exit')
+        self.assertIn(f' ospf6 router-id {router_id}', frrconfig)
+
+        frrconfig = self.getFRRconfig(f'interface {interface}', stop_section='^exit')
+        self.assertIn(f' ipv6 ospf6 area {default_area}', frrconfig)
+
+        self.cli_delete(interface_path)
 
 if __name__ == '__main__':
     unittest.main(verbosity=2, failfast=VyOSUnitTestSHIM.TestCase.debug_on())

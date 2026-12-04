@@ -254,6 +254,18 @@ let delete_node c_ptr path =
     | VT.Empty_path -> error_message := "Empty path"; 1
     | VT.Nonexistent_path -> error_message := "Path doesn't exist"; 1
 
+let clone_path c_ptr src_ptr path descent =
+    let ct = Root.get c_ptr in
+    let src = Root.get src_ptr in
+    let path = split_on_whitespace path in
+    try
+        error_message := "";
+        let new_ct = (CT.clone[@alert "-exn"]) ~descent:descent src ct path in
+        Root.set c_ptr new_ct;
+        0 (* return 0 *)
+    with
+    VT.Nonexistent_path -> error_message := "Path doesn't exist"; 1
+
 let rename_node c_ptr path newname =
     (* alert exn VT.rename:
         [Vytree.Empty_path] caught
@@ -448,13 +460,13 @@ let diff_compare cmds path c_ptr_l c_ptr_r =
         | D.Incommensurable -> error_message := "Incommensurable"; "#1@"
         | D.Empty_comparison -> error_message := "Empty comparison"; "#1@"
 
-let diff_show r_ptr c_ptr_l c_ptr_r path =
+let diff_show diff_comments r_ptr c_ptr_l c_ptr_r path =
     let path = split_on_whitespace path in
     let rt = Root.get r_ptr in
     let ct_l = Root.get c_ptr_l in
     let ct_r = Root.get c_ptr_r in
     try
-        (DS.diff_show[@alert "-exn"]) rt path ct_l ct_r
+        (DS.diff_show[@alert "-exn"]) ~diff_comments:diff_comments rt path ct_l ct_r
     with
         | D.Incommensurable -> error_message := "Incommensurable"; "#1@"
         | D.Empty_comparison -> error_message := "Empty comparison"; "#1@"
@@ -643,6 +655,7 @@ struct
   let () = I.internal "set_valueless" ((ptr void) @-> string @-> returning int) set_valueless
   let () = I.internal "delete_value" ((ptr void) @-> string @-> string @-> returning int) delete_value
   let () = I.internal "delete_node" ((ptr void) @-> string @-> returning int) delete_node
+  let () = I.internal "clone_path" ((ptr void) @-> (ptr void) @-> string @-> bool @-> returning int) clone_path
   let () = I.internal "rename_node" ((ptr void) @-> string @-> string @-> returning int) rename_node
   let () = I.internal "copy_node" ((ptr void) @-> string @-> string @-> returning int) copy_node
   let () = I.internal "set_tag" ((ptr void) @-> string @-> bool @-> returning int) set_tag
@@ -657,7 +670,7 @@ struct
   let () = I.internal "return_values" ((ptr void) @-> string @-> returning string) return_values
   let () = I.internal "diff_tree" (string @-> (ptr void) @-> (ptr void) @-> returning (ptr void)) diff_tree
   let () = I.internal "diff_compare" (bool @-> string @-> (ptr void) @-> (ptr void) @-> returning string) diff_compare
-  let () = I.internal "diff_show" ((ptr void) @-> (ptr void) @-> (ptr void) @-> string @-> returning string) diff_show
+  let () = I.internal "diff_show" (bool @-> (ptr void) @-> (ptr void) @-> (ptr void) @-> string @-> returning string) diff_show
   let () = I.internal "tree_union" ((ptr void) @-> (ptr void) @-> returning (ptr void)) tree_union
   let () = I.internal "tree_merge" (bool @-> (ptr void) @-> (ptr void) @-> returning (ptr void)) tree_merge
   let () = I.internal "reference_tree_to_json" (string @-> string @-> string @-> string @-> returning int) reference_tree_to_json

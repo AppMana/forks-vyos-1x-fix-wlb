@@ -26,8 +26,10 @@ from collections import defaultdict
 from json import loads
 
 from base_vyostest_shim import VyOSUnitTestSHIM
+from base_vyostest_shim import wrapped_error_regex
 
 from vyos.configsession import ConfigSessionError
+from vyos.defaults import vpp_failure_handler_marker
 from vyos.utils.convert import range_str_to_list
 from vyos.utils.convert import list_to_range_str
 from vyos.utils.process import process_named_running
@@ -120,12 +122,6 @@ def get_address(interface):
             return ip_address
 
 
-def wrapped_error_regex(message):
-    # Commit errors are line-wrapped when printed, so build a regex that
-    # matches the message across arbitrary whitespace including newlines
-    return r'\s+'.join(re.escape(word) for word in message.split())
-
-
 def get_isolated_cpus():
     isolated = read_file('/sys/devices/system/cpu/isolated')
     return range_str_to_list(isolated)
@@ -166,10 +162,14 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
             self.cli_delete(['vrf', 'name', vpp_exporter_vrf])
             self.cli_commit()
 
-            # delete address and any custom MAC and MTU for the Ethernet interface
+            # delete address, custom MAC and MTU, description and VLANs of the
+            # Ethernet interface
             self.cli_delete(['interfaces', 'ethernet', interface, 'address'])
             self.cli_delete(['interfaces', 'ethernet', interface, 'mac'])
             self.cli_delete(['interfaces', 'ethernet', interface, 'mtu'])
+            self.cli_delete(['interfaces', 'ethernet', interface, 'description'])
+            self.cli_delete(['interfaces', 'ethernet', interface, 'vif'])
+            self.cli_delete(['interfaces', 'ethernet', interface, 'vif-s'])
             self.cli_commit()
 
         self.assertFalse(os.path.exists(VPP_CONF))
@@ -372,9 +372,6 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
             )
             self.assertFalse(vif_icmpv6_ra_punt_feature.is_enabled)
 
-        # cleanup: delete the VLAN sub-interface
-        self.cli_delete(['interfaces', 'ethernet', interface, 'vif', vlan])
-
     def test_02_vpp_vxlan(self):
         vxlan_path = interfaces_path + ['vxlan']
         vni = '23'
@@ -451,10 +448,6 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
 
         # delete vxlan interface
         self.cli_delete(vxlan_path + [interface_vxlan])
-        self.cli_commit()
-
-        # delete vif Ethernet interface
-        self.cli_delete(['interfaces', 'ethernet', interface, 'vif'])
         self.cli_commit()
 
     def test_03_vpp_gre(self):
@@ -777,6 +770,15 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         # Check Interface, If-idx, ISN
         self.assertRegex(out, r'\s*eth1\s+\d+\s+\d+')
 
+        # T9702: a bridge member without VLANs must keep promiscuous mode
+        # after a commit under its ethernet node
+        _, out = rc_cmd(f'sudo vppctl show hardware-interfaces {interface}')
+        self.assertRegex(out, r'flags:.*\bpromisc\b')
+        self.cli_set(['interfaces', 'ethernet', interface, 'description', 'T9702'])
+        self.cli_commit()
+        _, out = rc_cmd(f'sudo vppctl show hardware-interfaces {interface}')
+        self.assertRegex(out, r'flags:.*\bpromisc\b')
+
         # Set non exist member
         # expect raise ConfigError
         self.cli_set(
@@ -875,6 +877,32 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         normalized_out = re.sub(r'\s+', ' ', out)
         self.assertRegex(normalized_out, r'10 1 \d+ off')
         self.assertRegex(out, r'\bloop23\s+\d+\s+\d+\s+\d+\s+\*\s+')
+
+        # A member without VLANs loses promiscuous mode when it leaves the
+        # bridge
+        self.cli_delete(
+            bridge_path + [interface_bridge, 'member', 'interface', interface]
+        )
+        self.cli_commit()
+
+        _, out = rc_cmd('sudo vppctl show mode')
+        self.assertIn(f'l3 {interface} ', out)
+        _, out = rc_cmd(f'sudo vppctl show hardware-interfaces {interface}')
+        self.assertNotRegex(out, r'flags:.*\bpromisc\b')
+
+        # A member with its own VLAN (vif) must keep promiscuous mode after
+        # it leaves the bridge
+        self.cli_set(bridge_path + [interface_bridge, 'member', 'interface', interface])
+        self.cli_set(['interfaces', 'ethernet', interface, 'vif', '10'])
+        self.cli_commit()
+        self.cli_delete(
+            bridge_path + [interface_bridge, 'member', 'interface', interface]
+        )
+        self.cli_commit()
+        _, out = rc_cmd('sudo vppctl show mode')
+        self.assertIn(f'l3 {interface} ', out)
+        _, out = rc_cmd(f'sudo vppctl show hardware-interfaces {interface}')
+        self.assertRegex(out, r'flags:.*\bpromisc\b')
 
         # cannot remove loopback interface while it is used as BVI
         self.cli_delete(interfaces_path + ['loopback', f'vpplo{vni}'])
@@ -1029,6 +1057,15 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         for required_string in required_str_list:
             self.assertIn(required_string, out)
 
+        # T9702: an xconnect member without VLANs must keep promiscuous mode
+        # after a commit under its ethernet node
+        _, out = rc_cmd(f'sudo vppctl show hardware-interfaces {interface}')
+        self.assertRegex(out, r'flags:.*\bpromisc\b')
+        self.cli_set(['interfaces', 'ethernet', interface, 'description', 'T9702'])
+        self.cli_commit()
+        _, out = rc_cmd(f'sudo vppctl show hardware-interfaces {interface}')
+        self.assertRegex(out, r'flags:.*\bpromisc\b')
+
         # Cannot add members of cross-connect interface to bond/bridge
         # expect raise ConfigError
         self.cli_set(
@@ -1047,6 +1084,29 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         _, out = rc_cmd('sudo vppctl show mode')
         for required_string in required_str_list:
             self.assertNotIn(required_string, out)
+
+        # A member without VLANs loses promiscuous mode when it leaves the
+        # xconnect
+        _, out = rc_cmd(f'sudo vppctl show hardware-interfaces {interface}')
+        self.assertNotRegex(out, r'flags:.*\bpromisc\b')
+
+        # re-create the xconnect with a member that has its own VLAN (vif)
+        self.cli_set(
+            xconn_path + [interface_xconnect, 'member', 'interface', interface]
+        )
+        self.cli_set(
+            xconn_path + [interface_xconnect, 'member', 'interface', interface_vxlan]
+        )
+        self.cli_set(['interfaces', 'ethernet', interface, 'vif', '10'])
+        self.cli_commit()
+
+        self.cli_delete(xconn_path + [interface_xconnect])
+        self.cli_commit()
+
+        # A member with its own VLAN (vif) must keep promiscuous mode after
+        # it leaves the xconnect
+        _, out = rc_cmd(f'sudo vppctl show hardware-interfaces {interface}')
+        self.assertRegex(out, r'flags:.*\bpromisc\b')
 
     def test_09_vpp_driver_options(self):
         driver_options = {
@@ -1348,7 +1408,7 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         out = vpp.api.nat44_show_running_config().forwarding_enabled
         self.assertTrue(out)
 
-    def test_15_vpp_sflow(self):
+    def test_15_1_vpp_sflow(self):
         base_sflow = ['system', 'sflow']
         sampling_rate = '1500'
         polling_interval = '55'
@@ -1415,6 +1475,35 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         # Check interfaces are deleted from VPP sFlow
         _, out = rc_cmd('sudo vppctl show sflow')
         self.assertIn('interfaces enabled: 0', out)
+
+    def test_15_2_vpp_sflow_bonding_member(self):
+        # T9312: enabling sFlow on a bonding member (a physical port) is
+        # allowed, but on the bond interface itself it is rejected.
+        bond_path = interfaces_path + ['bonding']
+        interface_bond = 'vppbond23'
+        base_sflow = ['system', 'sflow']
+
+        self.cli_set(base_sflow + ['server', '127.0.0.1'])
+        self.cli_set(base_sflow + ['vpp'])
+
+        # enable sFlow on a bonding member - it must be accepted
+        self.cli_set(bond_path + [interface_bond, 'member', 'interface', interface])
+        self.cli_set(bond_path + [interface_bond, 'mode', '802.3ad'])
+        self.cli_set(base_path + ['sflow', 'interface', interface])
+        self.cli_commit()
+
+        _, out = rc_cmd('sudo vppctl show sflow')
+        self.assertIn(f'sflow enable {interface}', out)
+        self.assertIn('interfaces enabled: 1', out)
+
+        # enabling sFlow on the bond interface itself must be rejected
+        self.cli_set(base_path + ['sflow', 'interface', interface_bond])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_discard()
+
+        # cleanup system sFlow
+        self.cli_delete(base_sflow)
 
     def test_16_resource_limits(self):
         max_map_count = '100000'
@@ -1489,10 +1578,6 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         # delete PPPoE config
         self.cli_delete(pppoe_base)
 
-        # delete vif Ethernet interface
-        self.cli_delete(['interfaces', 'ethernet', interface, 'vif'])
-        self.cli_commit()
-
     def test_17_2_vpp_pppoe_invalid_vif(self):
         # Test verify step behavior when referenced PPPoE interface does not actually exist
         pool = "TEST-POOL-2"
@@ -1522,10 +1607,8 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.cli_set(['interfaces', 'ethernet', interface, 'vif', vni])
         self.cli_commit()
 
-        # Cleanup PPPoE server configuration and created VIF
+        # Cleanup PPPoE server configuration
         self.cli_delete(pppoe_base)
-        self.cli_delete(['interfaces', 'ethernet', interface, 'vif', vni])
-        self.cli_commit()
 
     def test_17_3_vpp_pppoe_delete_invalid_vif(self):
         # Test verify step behavior when referenced PPPoE virtual interface was deleted
@@ -1548,9 +1631,8 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.cli_delete(pppoe_base + ['interface', f'{interface}.{vni}'])
         self.cli_commit()
 
-        # Cleanup PPPoE server configuration and created VIF
+        # Cleanup PPPoE server configuration
         self.cli_delete(pppoe_base)
-        self.cli_commit()
 
     def test_17_4_vpp_pppoe_invalid_sub_vif(self):
         # Test verify step behavior when referenced PPPoE
@@ -1584,10 +1666,8 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         )
         self.cli_commit()
 
-        # Cleanup PPPoE server configuration and created VIF
+        # Cleanup PPPoE server configuration
         self.cli_delete(pppoe_base)
-        self.cli_delete(['interfaces', 'ethernet', interface, 'vif-s', vif_s])
-        self.cli_commit()
 
     def test_18_1_kernel_options_hugepages(self):
         default_hp_size = '2M'
@@ -1846,9 +1926,6 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         # Ensure that VPP process is active
         self.assertTrue(process_named_running(PROCESS_NAME))
 
-        # Cleanup
-        self.cli_delete(['interfaces', 'ethernet', interface, 'vif', vlan])
-
     def test_23_1_vpp_acl_subinterface(self):
         base_acl = base_path + ['acl', 'ip']
         vlan = '200'
@@ -1888,9 +1965,6 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.assertEqual(
             list(acl_interfaces[0].acls)[: acl_interfaces[0].count], [acl_index]
         )
-
-        # Cleanup
-        self.cli_delete(['interfaces', 'ethernet', interface, 'vif', vlan])
 
     def test_23_2_vpp_acl_bond_with_vif(self):
         base_acl = base_path + ['acl', 'ip']
@@ -2412,6 +2486,132 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         file_content = read_file(vpp_exporter_service_file)
         self.assertIn(f'ip vrf exec {vpp_exporter_vrf}', file_content)
         self.assertTrue(process_named_running(VPP_EXPORTER_PROCESS_NAME))
+
+    def test_30_vpp_restart_after_crash(self):
+        # The failure handler deletes 'vpp' and adds it back. One case of each
+        # kind that takes part in it:
+        # - 'interfaces vpp' (a bond), the exporter and PPPoE on a VPP
+        #   interface: guarded by the removal checks in vpp.py. VPP loses the
+        #   bond in the crash, so the bonding script has to create it again
+        # - per-node counters: re-run the Prometheus config as a dependent
+        # - IPFIX: a 'vpp' subsection whose cleanup needs the VPP API, which is
+        #   gone after the crash
+        # - a VLAN, and an ACL on it: the sub-interface has to come back in
+        #   VPP, and features bound to it with it
+        interface_bond = 'vppbond30'
+        bond_address = '192.0.2.30'
+        vlan = '200'
+        vlan_address = '198.51.100.30'
+        acl_name = 'ACL30'
+        pppoe_base = ['service', 'pppoe-server']
+        pool = 'POOL30'
+
+        # Configure one case of each kind; VPP runs with all of it
+        # 'interfaces vpp', the exporter and its per-node counters. A bond
+        # without members, so no second NIC is needed; a non-default mode
+        # shows its settings come back with it
+        self.cli_set(
+            interfaces_path
+            + ['bonding', interface_bond, 'address', f'{bond_address}/32']
+        )
+        self.cli_set(
+            interfaces_path + ['bonding', interface_bond, 'mode', 'active-backup']
+        )
+        self.cli_set(prometheus_base_path + ['vpp-exporter'])
+        self.cli_set(resource_path + ['memory', 'stats', 'per-node-counters'])
+
+        # PPPoE server on a VPP interface
+        self.cli_set(pppoe_base + ['authentication', 'mode', 'noauth'])
+        self.cli_set(pppoe_base + ['gateway-address', '10.30.0.1'])
+        self.cli_set(pppoe_base + ['client-ip-pool', pool, 'range', '10.30.0.0/24'])
+        self.cli_set(pppoe_base + ['default-pool', pool])
+        self.cli_set(pppoe_base + ['interface', interface])
+
+        # IPFIX on the VPP interface
+        self.cli_set(base_path + ['ipfix', 'interface', interface])
+        self.cli_set(
+            base_path
+            + ['ipfix', 'collector', '127.0.0.2', 'source-address', '127.0.0.1']
+        )
+
+        # A VLAN on the VPP interface, with an ACL bound to it
+        self.cli_set(
+            ['interfaces', 'ethernet', interface, 'vif', vlan, 'address']
+            + [f'{vlan_address}/24']
+        )
+        self.cli_set(
+            base_path
+            + ['acl', 'ip', 'tag-name', acl_name, 'rule', '10', 'action', 'permit']
+        )
+        self.cli_set(
+            base_path
+            + ['acl', 'ip', 'interface', f'{interface}.{vlan}', 'input']
+            + ['acl-tag', '10', 'tag-name', acl_name]
+        )
+        self.cli_commit()
+
+        # Crash VPP: systemd starts vpp-failure-handler, which deletes 'vpp'
+        # and adds it back, starting VPP again
+        _, old_pid = rc_cmd('systemctl show --property MainPID --value vpp.service')
+        # A signal VPP does not exit cleanly on, so systemd starts the
+        # OnFailure= handler; 'systemctl stop' would not
+        rc, _ = rc_cmd('sudo systemctl kill --signal SIGSEGV vpp.service')
+        self.assertEqual(rc, 0)
+
+        # Wait up to 2 minutes for the handler. Restored once VPP runs under a
+        # new PID and the oneshot handler has finished; MainPID is 0 while VPP
+        # is down
+        deadline = time.monotonic() + 120
+        restored = False
+        while time.monotonic() < deadline:
+            _, pid = rc_cmd('systemctl show --property MainPID --value vpp.service')
+            _, handler = rc_cmd(
+                'systemctl show --property ActiveState --value '
+                'vpp-failure-handler.service'
+            )
+            if pid not in ('0', old_pid) and handler == 'inactive':
+                restored = True
+                break
+            time.sleep(1)
+
+        # VPP is back, and the handler succeeded and cleaned up its marker
+        self.assertTrue(restored)
+        _, result = rc_cmd(
+            'systemctl show --property Result --value vpp-failure-handler.service'
+        )
+        self.assertEqual(result, 'success')
+        # A leftover marker would let a later user 'delete vpp' skip its checks
+        self.assertFalse(os.path.exists(vpp_failure_handler_marker))
+
+        # Configuration outside the 'vpp' section is back in the dataplane
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{interface}\s+tap4096')
+        _, out = rc_cmd('sudo vppctl show bond details')
+        self.assertIn('BondEthernet30', out)
+        self.assertIn('mode: active-backup', out)
+        _, out = rc_cmd('sudo vppctl show interface BondEthernet30')
+        self.assertRegex(out, r'BondEthernet30\s+\d+\s+up')
+        self.assertEqual(bond_address, get_address(interface_bond))
+        # systemd restarts the exporter along with VPP
+        self.assertTrue(process_named_running(VPP_EXPORTER_PROCESS_NAME))
+
+        _, out = rc_cmd(f'sudo vppctl show interface {interface}.{vlan}')
+        self.assertRegex(out, rf'{interface}\.{vlan}\s+\d+\s+up')
+        self.assertEqual(vlan_address, get_address(f'{interface}.{vlan}'))
+
+        # Features in the 'vpp' section are back too
+        _, out = rc_cmd('sudo vppctl show flowprobe feature')
+        self.assertIn(f'{interface} ip4 rx tx', out)
+        _, out = rc_cmd('sudo vppctl show acl-plugin acl')
+        self.assertIn(f'tag {{{acl_name}}}', out)
+        self.assertIn('applied inbound', out)
+
+        # Clean up what tearDown does not remove; the ACL goes too, as it
+        # still references the VLAN
+        self.cli_delete(pppoe_base)
+        self.cli_delete(base_path + ['acl'])
+        self.cli_delete(['interfaces', 'ethernet', interface, 'vif'])
+        self.cli_commit()
 
 
 if __name__ == '__main__':

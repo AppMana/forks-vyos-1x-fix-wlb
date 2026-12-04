@@ -32,6 +32,7 @@ from vyos.config import Config
 from vyos.config import config_dict_merge
 from vyos.configdict import get_dhcp_interfaces
 from vyos.configdict import get_pppoe_interfaces
+from vyos.configdict import get_wwan_interfaces
 from vyos.defaults import frr_debug_enable
 from vyos.utils.dict import dict_search
 from vyos.utils.dict import dict_set_nested
@@ -39,6 +40,7 @@ from vyos.utils.file import read_file
 from vyos.utils.file import write_file
 from vyos.utils.process import rc_cmd
 from vyos.template import get_dhcp_router
+from vyos.template import get_wwan_router
 from vyos.template import render_to_string
 from vyos import ConfigError
 
@@ -46,6 +48,75 @@ def debug(message):
     if not os.path.exists(frr_debug_enable):
         return
     print(message)
+
+# options of a static route in staticd.frr.j2 which are followed by a value
+static_route_options = ['tag', 'table', 'nexthop-vrf', 'segments', 'source', 'profile']
+
+def drop_conflicting_discard_routes(output: str) -> tuple:
+    """
+    FRR staticd refuses a blackhole or reject route next to another route of
+    the same prefix and distance, and frr-reload.py then loses every static
+    route of that reload. protocols_static.py refuses this for static routes,
+    but the default route of a DHCP or PPPoE interface changes without a
+    commit of the static routes. Drop the blackhole and reject routes of such
+    a prefix from the rendered configuration.
+
+    Returns the configuration and a message for every dropped route.
+    """
+    from vyos.utils.network import normalize_prefix
+
+    lines = output.splitlines()
+    routes = {}
+    vrf = None
+    for index, line in enumerate(lines):
+        tokens = line.split()
+        if len(tokens) == 2 and tokens[0] == 'vrf':
+            vrf = tokens[1]
+            continue
+        if tokens == ['exit-vrf']:
+            vrf = None
+            continue
+        # <afi> route <prefix> <next-hop> [options]
+        if len(tokens) < 4 or tokens[0] not in ['ip', 'ipv6'] or tokens[1] != 'route':
+            continue
+
+        table = None
+        distance = None
+        options = iter(tokens[4:])
+        for token in options:
+            if token in static_route_options:
+                value = next(options, None)
+                if token == 'table':
+                    table = value
+            elif token.isdigit() and distance is None:
+                distance = int(token)
+        # FRR uses distance 1 if none is given
+        key = (vrf, tokens[0], table, normalize_prefix(tokens[2]), distance or 1)
+        routes.setdefault(key, []).append((index, tokens[3] in ['blackhole', 'reject']))
+
+    drop = []
+    messages = []
+    for (vrf, _, table, prefix, distance), entries in routes.items():
+        discards = [index for index, discard in entries if discard]
+        if not discards or len(discards) == len(entries):
+            continue
+        context = ''
+        if vrf:
+            context += f' in VRF "{vrf}"'
+        if table:
+            context += f' in table {table}'
+        for index in discards:
+            drop.append(index)
+            messages.append(f'Static route "{lines[index].strip()}"{context} not '
+                            f'applied, FRR refuses a blackhole or reject route '
+                            f'next to another route of prefix {prefix} with the '
+                            f'same distance {distance}')
+
+    if not drop:
+        return output, messages
+    drop = set(drop)
+    output = os.linesep.join(line for index, line in enumerate(lines) if index not in drop)
+    return output, messages
 
 frr_config_file: str = '/run/frr/config/vyos.frr.conf'
 # Configuration of the last successful reload, for consumers which have no
@@ -508,7 +579,7 @@ def get_frrender_dict(conf: Config, argv=None) -> dict:
                                   no_tag_node_value_mangle=True)
         dict.update({'static' : static})
     elif conf.exists_effective(static_cli_path):
-        # Use a copy - static.dhcp/static.pppoe below may be merged in,
+        # Use a copy - static.dhcp/static.pppoe/static.wwan below may be merged in,
         # and deleted_protocol is shared by reference with other protocols
         dict.update({'static' : deleted_protocol.copy()})
 
@@ -531,10 +602,14 @@ def get_frrender_dict(conf: Config, argv=None) -> dict:
     tmp = get_pppoe_interfaces(conf)
     if tmp: dict_set_nested('static.pppoe', tmp, dict)
 
+    tmp = get_wwan_interfaces(conf)
+    if tmp:
+        dict_set_nested('static.wwan', tmp, dict)
+
     # T6991/T9054: "protocols static" may have been deleted while a DHCP or
     # PPPoE interface still contributes a default route - in that case the
     # static section must still be rendered, so drop the deletion marker
-    if 'static' in dict and ('dhcp' in dict['static'] or 'pppoe' in dict['static']):
+    if 'static' in dict and any(k in dict['static'] for k in ('dhcp', 'pppoe', 'wwan')):
         dict['static'].pop('deleted', None)
 
     # keep a re-usable list of dependent VRFs
@@ -654,11 +729,13 @@ def get_frrender_dict(conf: Config, argv=None) -> dict:
             if 'rpki' in vrf_config.get('protocols', []):
                 rpki = conf.get_config_dict(rpki_vrf_path, key_mangling=('-', '_'), get_first_key=True,
                                             with_pki=True, with_recursive_defaults=True)
-                rpki_ssh_key_base = '/run/frr/id_rpki'
+                # The same cache can be in several VRFs, so add the VRF name.
+                # '.' is used as separator, as it is not allowed in a VRF name
+                rpki_ssh_key_base = f'/run/frr/id_rpki.{vrf_name}'
                 for cache, cache_config in rpki.get('cache',{}).items():
                     if 'ssh' in cache_config:
-                        cache_config['ssh']['public_key_file'] = f'{rpki_ssh_key_base}_{cache}.pub'
-                        cache_config['ssh']['private_key_file'] = f'{rpki_ssh_key_base}_{cache}'
+                        cache_config['ssh']['public_key_file'] = f'{rpki_ssh_key_base}.{cache}.pub'
+                        cache_config['ssh']['private_key_file'] = f'{rpki_ssh_key_base}.{cache}'
                 dict_set_nested(f'{protocol_dict_path}.rpki', rpki, vrf)
             elif conf.exists_effective(rpki_vrf_path):
                 dict_set_nested(f'{protocol_dict_path}.rpki', deleted_protocol, vrf)
@@ -672,7 +749,7 @@ def get_frrender_dict(conf: Config, argv=None) -> dict:
                                               no_tag_node_value_mangle=True)
                 dict_set_nested(f'{protocol_dict_path}.static', static, vrf)
             elif conf.exists_effective(static_vrf_path):
-                # Use a copy - static.dhcp/static.pppoe below may be merged in,
+                # Use a copy - static.dhcp/static.pppoe/static.wwan below may be merged in,
                 # and deleted_protocol is shared by reference with other protocols
                 dict_set_nested(f'{protocol_dict_path}.static', deleted_protocol.copy(), vrf)
 
@@ -683,12 +760,16 @@ def get_frrender_dict(conf: Config, argv=None) -> dict:
             tmp = get_pppoe_interfaces(conf, vrf_name)
             if tmp: dict_set_nested(f'name.{vrf_name}.protocols.static.pppoe', tmp, vrf)
 
+            tmp = get_wwan_interfaces(conf, vrf_name)
+            if tmp:
+                dict_set_nested(f'name.{vrf_name}.protocols.static.wwan', tmp, vrf)
+
             # T6991/T9054: "protocols static" may have been deleted while a
             # DHCP or PPPoE interface still contributes a default route - in
             # that case the static section must still be rendered, so drop
             # the deletion marker
             static_dict = dict_search(f'{protocol_dict_path}.static', vrf)
-            if static_dict and ('dhcp' in static_dict or 'pppoe' in static_dict):
+            if static_dict and any(k in static_dict for k in ('dhcp', 'pppoe', 'wwan')):
                 static_dict.pop('deleted', None)
 
             vrf_vni_path = ['vrf', 'name', vrf_name, 'vni']
@@ -787,10 +868,31 @@ def get_dhcp_route_interfaces(config_dict) -> set:
 
     return interfaces
 
+
+def get_wwan_route_interfaces(config_dict) -> set:
+    """Collect all WWAN interfaces whose default route is derived from the
+    gateway of their bearer, which is read by the "get_wwan_router" Jinja
+    filter and thus changes independently of the CLI configuration.
+    """
+    interfaces = set()
+    if not isinstance(config_dict, dict):
+        return interfaces
+
+    static = config_dict.get('static')
+    if isinstance(static, dict):
+        interfaces.update(static.get('wwan', {}))
+    for vrf_name in dict_search('vrf.name', config_dict) or {}:
+        static = dict_search(f'vrf.name.{vrf_name}.protocols.static', config_dict)
+        if isinstance(static, dict):
+            interfaces.update(static.get('wwan', {}))
+
+    return interfaces
+
 class FRRender:
     # Configuration of the last successful apply(), see generate()
     cached_config_dict = {}
     cached_dhcp_gateways = {}
+    cached_wwan_gateways = {}
     def __init__(self):
         self._frr_conf = frr_config_file
         # Configuration rendered by generate(), which apply() has not
@@ -816,6 +918,14 @@ class FRRender:
             for interface in get_dhcp_route_interfaces(config_dict)
         }
 
+        wwan_gateways = {
+            interface: (
+                get_wwan_router(interface, 'ipv4'),
+                get_wwan_router(interface, 'ipv6'),
+            )
+            for interface in get_wwan_route_interfaces(config_dict)
+        }
+
         # A render which did not reach apply() must not count as applied
         self._pending = None
 
@@ -825,6 +935,7 @@ class FRRender:
         if (
             self.cached_config_dict == config_dict
             and self.cached_dhcp_gateways == dhcp_gateways
+            and self.cached_wwan_gateways == wwan_gateways
             and read_file(self._frr_conf, None)
             == read_file(frr_applied_config_file, None)
         ):
@@ -953,6 +1064,17 @@ class FRRender:
         # remove any accidentally added empty newline to not confuse FRR
         output = os.linesep.join([s for s in output.splitlines() if s])
 
+        # T9482: the default route of a DHCP or PPPoE interface can collide with
+        # a blackhole or reject route, FRR would refuse the whole reload
+        output, errors = drop_conflicting_discard_routes(output)
+        if errors:
+            from systemd import journal
+            for error in errors:
+                debug(error)
+                # journal fields must be upper case, else they are dropped
+                journal.send(error, PRIORITY=journal.LOG_ERR,
+                             SYSLOG_IDENTIFIER='vyos-frrender')
+
         if '!!' in output:
             raise ConfigError('FRR configuration contains "!!" which is not allowed')
 
@@ -963,7 +1085,7 @@ class FRRender:
         # Only apply() makes this the cached configuration. If FRR does not
         # take it, the next commit must render and apply it again instead of
         # reporting no changes (T9442).
-        self._pending = (config_dict, dhcp_gateways)
+        self._pending = (config_dict, dhcp_gateways, wwan_gateways)
         return True
 
     def apply(self, count_max=5):
@@ -1016,4 +1138,8 @@ class FRRender:
         # FRR runs the rendered configuration now, remember it for the change
         # detection of generate()
         if pending is not None:
-            self.cached_config_dict, self.cached_dhcp_gateways = pending
+            (
+                self.cached_config_dict,
+                self.cached_dhcp_gateways,
+                self.cached_wwan_gateways,
+            ) = pending

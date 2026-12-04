@@ -21,6 +21,7 @@ import sys
 import syslog
 import signal
 import select
+import socket
 import threading
 
 from pyroute2 import IPRoute # pylint: disable = no-name-in-module
@@ -74,6 +75,10 @@ _iface_prev_operstate: dict[str, str] = {}
 # is not lost (T9086).
 _in_commit_skip = False
 
+# How often DHCP clients are reconciled against live operstate outside of
+# commits, as a safety net for a link event that was never acted on.
+DHCP_RECONCILE_INTERVAL = 5
+
 # WWAN sessions are re-dialled from a periodic reconcile pass rather than from
 # netlink events. A modem that never connected in the first place produces no
 # edge at all, and a cdc_mbim/qmi_wwan netdev sits at operstate "unknown" while
@@ -86,12 +91,21 @@ WWAN_RECONCILE_INTERVAL = 30
 WWAN_BACKOFF_MIN = 30
 WWAN_BACKOFF_MAX = 900
 
+# How often a static bearer which could not be applied completely after a
+# re-dial is tried again, one reconcile pass apart. The settings of a family
+# can arrive late, or the network may never supply it.
+WWAN_REAPPLY_RETRIES = 10
+
 _wwan_next_attempt: dict[str, float] = {}
 _wwan_backoff: dict[str, int] = {}
 
 # Interfaces with a dial in flight. Dialling blocks for tens of seconds, so it
 # runs on a worker thread and must not be started twice for one interface.
 _wwan_dialing: set[str] = set()
+
+# Interfaces whose bearer is still to be applied completely, with the number of
+# attempts left.
+_wwan_reapply_pending: dict[str, int] = {}
 _wwan_lock = threading.Lock()
 
 # Legacy re-dial cron job, superseded by _reconcile_wwan(). Only present on a
@@ -177,9 +191,9 @@ def _handle_dhcp_events(operstate: Optional[str], ifname: str) -> None:
         if is_systemd_service_active(systemdV4_service):
             syslog.syslog(syslog.LOG_DEBUG, f'Stopping {systemdV4_service}...')
             stop_systemd_unit(systemdV4_service, raise_on_failure=False)
-        if is_systemd_service_active(systemdV6_service):
-            syslog.syslog(syslog.LOG_DEBUG, f'Stopping {systemdV6_service}...')
-            stop_systemd_unit(systemdV6_service, raise_on_failure=False)
+        # dhcp6c is left running (T9675): a Release sent without carrier
+        # never reaches the server. The restart on UP releases and
+        # re-solicits on the live link instead.
 
     elif operstate == 'UP':
         v6_restart = False
@@ -285,6 +299,53 @@ def _wwan_dial_wanted(ifname: str) -> bool:
 
     return True
 
+def _wwan_reapply(ifname: str) -> None:
+    """ Re-apply the addressing of a re-dialled WWAN interface. An incomplete
+    result is left pending for _reconcile_wwan() to try again. """
+    from vyos.config import Config
+    from vyos.configdict import get_interface_dict
+    from vyos.ifconfig import WWANIf
+
+    try:
+        _, config = get_interface_dict(Config(), ['interfaces', 'wwan'], ifname)
+        complete = WWANIf(ifname).reapply_bearer(config)
+    except Exception as e:
+        syslog.syslog(syslog.LOG_ERR, f'Error applying the bearer of {ifname}: {e}')
+        complete = False
+
+    with _wwan_lock:
+        # _reconcile_wwan() drops the interface meanwhile once it is gone,
+        # disabled or disconnected, which must not be undone here
+        left = _wwan_reapply_pending.pop(ifname, None)
+        if left is None or complete:
+            return None
+        if left > 1:
+            _wwan_reapply_pending[ifname] = left - 1
+            return None
+
+    syslog.syslog(syslog.LOG_WARNING,
+                  f'Giving up applying the bearer of {ifname}, '
+                  'its settings stayed incomplete')
+
+def _wwan_retry_reapply(ifname: str) -> None:
+    """ One more attempt at a bearer which was left incomplete. Runs on a
+    worker thread, as the bearer is polled for its settings. """
+    try:
+        if _wwan_dial_wanted(ifname):
+            _wwan_reapply(ifname)
+    finally:
+        with _wwan_lock:
+            _wwan_dialing.discard(ifname)
+
+def _wwan_retry_reapply_async(ifname: str) -> None:
+    with _wwan_lock:
+        if ifname in _wwan_dialing:
+            return None
+        _wwan_dialing.add(ifname)
+
+    threading.Thread(target=_wwan_retry_reapply, args=(ifname,),
+                     name=f'wwan-reapply-{ifname}', daemon=True).start()
+
 def _wwan_dial(ifname: str, config: dict) -> None:
     """ Re-establish a lost WWAN session. Runs on a worker thread - dialling
     blocks for as long as the modem takes to answer, and the event loop must
@@ -314,6 +375,14 @@ def _wwan_dial(ifname: str, config: dict) -> None:
 
             syslog.syslog(syslog.LOG_INFO, f'Re-dialled WWAN interface {ifname}')
             _wwan_clear_backoff(ifname)
+
+            # The new session can come back with a different address or
+            # gateway, so a static bearer has to be applied again - unless a
+            # commit started meanwhile, which applies it itself.
+            with _wwan_lock:
+                _wwan_reapply_pending[ifname] = WWAN_REAPPLY_RETRIES
+            if _wwan_dial_wanted(ifname):
+                _wwan_reapply(ifname)
             return None
 
         _wwan_defer(ifname, f'Failed to re-dial WWAN interface {ifname}')
@@ -362,7 +431,17 @@ def _reconcile_wwan() -> None:
         ['interfaces', 'wwan'], key_mangling=('-', '_'), get_first_key=True
     )
     if not config_dict:
+        with _wwan_lock:
+            _wwan_reapply_pending.clear()
         return None
+
+    # Nothing left to apply for an interface which is gone, disabled or
+    # administratively disconnected
+    with _wwan_lock:
+        for ifname in list(_wwan_reapply_pending):
+            if (ifname not in config_dict or 'disable' in config_dict[ifname]
+                    or is_admin_disconnected(ifname)):
+                _wwan_reapply_pending.pop(ifname, None)
 
     for ifname, config in config_dict.items():
         # Do not dial an interface the user has explicitly disabled, but let it
@@ -380,6 +459,9 @@ def _reconcile_wwan() -> None:
 
         if is_wwan_connected(ifname):
             _wwan_clear_backoff(ifname)
+            # The session is up but its bearer was not applied completely
+            if ifname in _wwan_reapply_pending:
+                _wwan_retry_reapply_async(ifname)
             continue
 
         if monotonic() < _wwan_next_attempt.get(ifname, 0):
@@ -425,17 +507,16 @@ def main():
                       f'Failed to remove {WWAN_LEGACY_CRON}: {e}')
 
     # Establish a baseline so the first UP re-notification is not mistaken
-    # for a real interface transition.
-    for link in ipr.get_links():
-        attrs = dict(link.get('attrs', []))
-        ifname = attrs.get('IFLA_IFNAME')
-        operstate = attrs.get('IFLA_OPERSTATE')
-        if ifname and match_iface(ifname) and operstate in ['UP', 'DOWN']:
-            _iface_prev_operstate[ifname] = operstate
+    # for a real interface transition. Nothing is tracked yet, so this only
+    # seeds. It reads sysfs: a request on the subscribed socket would move
+    # notifications arriving meanwhile into pyroute2's backlog, where
+    # select() no longer sees them (T9675).
+    _reconcile_dhcp_operstate()
 
     fd = ipr.fileno()
 
     wwan_next_reconcile = 0.0
+    dhcp_next_reconcile = monotonic() + DHCP_RECONCILE_INTERVAL
 
     global running
     while running:
@@ -482,7 +563,11 @@ def main():
                 _reconcile_wwan()
 
             if not rlist:
-                # timeout - retry
+                # Only while idle - pending events are processed below anyway,
+                # reconciling now would act on them before they are read
+                if monotonic() >= dhcp_next_reconcile:
+                    dhcp_next_reconcile = monotonic() + DHCP_RECONCILE_INTERVAL
+                    _reconcile_dhcp_operstate()
                 continue
 
             # Receive and process any messages
@@ -492,16 +577,15 @@ def main():
                 attrs = dict(message.get('attrs', []))
                 ifname = attrs.get('IFLA_IFNAME', None) or attrs.get('IFA_LABEL', None)
 
+                # IPv6 address messages carry no IFA_LABEL. Not resolved via
+                # ipr: its reply would be read together with any queued
+                # notification, which then sits in pyroute2's backlog unseen
+                # by select() until an unrelated event arrives (T9675).
                 if not ifname and 'index' in message:
                     try:
-                        links = ipr.get_links(message['index'])
-                        if links:
-                            ifname = dict(links[0].get('attrs', [])).get('IFLA_IFNAME', None)
-                    except NetlinkError:
-                        # Interface can disappear between the netlink event
-                        # arriving and this get_links() lookup (e.g. pppoe
-                        # teardown). Skip the message rather than breaking
-                        # the entire ipr.get() batch with an ENODEV error.
+                        ifname = socket.if_indextoname(message['index'])
+                    except OSError:
+                        # Interface already gone (e.g. pppoe teardown)
                         continue
 
                 # Bail out early - no interface name in the message

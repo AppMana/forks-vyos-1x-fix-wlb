@@ -184,13 +184,18 @@ def create_certificate(cert_req, ca_cert, ca_private_key, valid_days=365, cert_t
     elif cert_type == 'server':
         ext_key_usage = [ExtendedKeyUsageOID.SERVER_AUTH]
 
-    builder = x509.CertificateBuilder() \
-        .subject_name(cert_req.subject) \
-        .issuer_name(ca_cert.subject) \
-        .public_key(cert_req.public_key()) \
-        .serial_number(x509.random_serial_number()) \
-        .not_valid_before(datetime.datetime.utcnow()) \
-        .not_valid_after(datetime.datetime.utcnow() + datetime.timedelta(days=int(valid_days)))
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(cert_req.subject)
+        .issuer_name(ca_cert.subject)
+        .public_key(cert_req.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.datetime.now(datetime.UTC))
+        .not_valid_after(
+            datetime.datetime.now(datetime.UTC)
+            + datetime.timedelta(days=int(valid_days))
+        )
+    )
 
     builder = builder.add_extension(x509.BasicConstraints(ca=is_ca, path_length=0 if is_sub_ca else None), critical=True)
     builder = builder.add_extension(x509.KeyUsage(
@@ -380,6 +385,14 @@ def is_ca_certificate(cert):
         return ext.value.ca
     except ExtensionNotFound:
         return False
+
+def get_rsa_key_size(obj):
+    # Modulus size of an RSA key or a certificate's RSA public key, else None
+    if isinstance(obj, x509.Certificate):
+        obj = obj.public_key()
+    if isinstance(obj, (rsa.RSAPrivateKey, rsa.RSAPublicKey)):
+        return obj.key_size
+    return None
 
 def verify_certificate(cert, ca_cert):
     # Verify certificate was signed by specified CA

@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-#
 # Copyright VyOS maintainers and contributors <maintainers@vyos.io>
 #
 # This program is free software; you can redistribute it and/or modify
@@ -37,6 +35,7 @@ from vyos.ifconfig import WiFiIf
 from vyos.template import render
 from vyos.utils.dict import dict_search
 from vyos.utils.kernel import check_kmod
+from vyos.utils.kernel import verify_kmod
 from vyos.utils.kernel import is_module_loaded
 from vyos.utils.file import read_file
 from vyos.utils.file import write_file
@@ -157,6 +156,8 @@ def verify(wifi):
         verify_bridge_delete(wifi)
         return None
 
+    verify_kmod('mac80211')
+
     if 'physical_device' not in wifi:
         raise ConfigError('You must specify a physical-device "phy"')
 
@@ -207,16 +208,17 @@ def verify(wifi):
 
         elif 'wpa' in wifi['security']:
             wpa = wifi['security']['wpa']
-            if not any(i in ['passphrase', 'radius'] for i in wpa):
-                raise ConfigError('Missing WPA key or RADIUS server')
+            if not any(i in ['password', 'radius'] for i in wpa):
+                raise ConfigError('Missing WPA password or RADIUS server')
 
             if 'username' in wpa:
-                if 'passphrase' not in wpa:
-                    raise ConfigError('WPA-Enterprise configured - missing passphrase!')
-            elif 'passphrase' in wpa:
-                # check if passphrase meets the regex .{8,63}
-                if len(wpa['passphrase']) < 8 or len(wpa['passphrase']) > 63:
-                    raise ConfigError('WPA passphrase must be between 8 and 63 characters long')
+                if wifi['type'] != 'station':
+                    raise ConfigError('WPA-Enterprise username is only supported in station mode!')
+                if 'password' not in wpa:
+                    raise ConfigError('WPA-Enterprise configured - missing password!')
+            elif 'password' in wpa:
+                if len(wpa['password']) < 8 or len(wpa['password']) > 63:
+                    raise ConfigError('WPA password must be between 8 and 63 characters long')
             if 'radius' in wpa:
                 if 'server' in wpa['radius']:
                     for server in wpa['radius']['server']:
@@ -258,7 +260,8 @@ def verify(wifi):
     return None
 
 def generate(wifi):
-    check_kmod('mac80211')
+    # verify_kmod() is called in verify(), so verify=False
+    check_kmod('mac80211', verify=False)
 
     interface = wifi['ifname']
 

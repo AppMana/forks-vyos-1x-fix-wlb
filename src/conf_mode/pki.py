@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-#
 # Copyright VyOS maintainers and contributors <maintainers@vyos.io>
 #
 # This program is free software; you can redistribute it and/or modify
@@ -31,6 +29,7 @@ from vyos.defaults import internal_ports
 from vyos.defaults import systemd_services
 from vyos.pki import encode_certificate
 from vyos.pki import find_chain
+from vyos.pki import get_rsa_key_size
 from vyos.pki import is_ca_certificate
 from vyos.pki import load_certificate
 from vyos.pki import load_public_key
@@ -56,6 +55,7 @@ airbag.enable()
 
 vyos_certbot_dir = directories['certbot']
 vyos_ca_certificates_dir = directories['ca_certificates']
+rsa_key_size_max = 8192
 
 # keys to recursively search for under specified path
 sync_search = [
@@ -87,6 +87,8 @@ sync_search = [
     {
         'keys': ['key'],
         'path': ['protocols', 'rpki', 'cache'],
+        # also search 'vrf name <vrf> protocols rpki cache'
+        'vrf': True,
     },
     {
         'keys': ['certificate', 'ca_certificate', 'local_key', 'remote_key'],
@@ -103,6 +105,10 @@ sync_search = [
     {
         'keys': ['certificate', 'ca_certificate'],
         'path': ['service', 'stunnel'],
+    },
+    {
+        'keys': ['certificate', 'ca_certificate'],
+        'path': ['service', 'monitoring', 'telegraf'],
     }
 ]
 
@@ -118,6 +124,18 @@ sync_translate = {
     'crypt_key': 'openvpn',
     'key': 'openssh',
 }
+
+def search_configs(pki_system, search):
+    """Return (CLI path prefix, config) pairs to search for references:
+    the system config and, for VRF aware entries, every VRF config"""
+    # The system config needs no prefix in front of its CLI paths
+    configs = [([], pki_system)]
+    if search.get('vrf'):
+        # A VRF config is searched with the same path as the system config,
+        # its CLI paths start with "vrf name <vrf>"
+        for vrf, vrf_config in (dict_search_args(pki_system, 'vrf', 'name') or {}).items():
+            configs.append((['vrf', 'name', vrf], vrf_config))
+    return configs
 
 def dispatch_dependents_for_reference(pki_system, search, key, item_name, conf, D):
     """If item_name is referenced under key somewhere below search['path']
@@ -296,17 +314,20 @@ def certbot_renewal_due(name: str) -> bool:
     """
     from datetime import datetime
     from datetime import timedelta
+    from datetime import UTC
 
     tmp = read_file(f'{vyos_certbot_dir}/live/{name}/cert.pem', defaultonfailure=None)
     if tmp is None:
         return True
     try:
-        expiry = load_certificate(tmp, wrap_tags=False).not_valid_after
+        expiry = load_certificate(tmp, wrap_tags=False).not_valid_after.replace(
+            tzinfo=UTC
+        )
     except Exception:
         return True
 
     renew_before_expiry_days = 30
-    return datetime.utcnow() >= expiry - timedelta(days=renew_before_expiry_days)
+    return datetime.now(UTC) >= expiry - timedelta(days=renew_before_expiry_days)
 
 def any_certbot_renewal_due(certificates: dict) -> bool:
     """True if any ACME-managed certificate in this pki['certificate']
@@ -466,7 +487,10 @@ def get_config(config=None):
                     node_present = dict_search_args(pki, changed_key, item_name)
 
                 if node_present:
-                    dispatch_dependents_for_reference(pki['system'], search, key, item_name, conf, D)
+                    # Update every service that uses the changed item, also one in
+                    # a VRF config (e.g. an RPKI cache in "vrf name <vrf>")
+                    for _, system in search_configs(pki['system'], search):
+                        dispatch_dependents_for_reference(system, search, key, item_name, conf, D)
 
     # find_chain() based consumers (HAProxy, HTTPS, stunnel, sstpc,
     # openconnect, IPsec, eapol, ...) build their full certificate chain
@@ -553,9 +577,9 @@ def is_valid_certificate(raw_data):
 def is_valid_ca_certificate(raw_data):
     # Check if this is a valid certificate with CA attributes
     cert = load_certificate(raw_data, wrap_tags=True)
-    if not cert:
+    if not is_ca_certificate(cert):
         return False
-    return is_ca_certificate(cert)
+    return cert
 
 def is_valid_public_key(raw_data):
     # If it loads correctly we're good, or return False
@@ -587,6 +611,12 @@ def is_valid_dh_parameters(raw_data):
     # If it loads correctly we're good, or return False
     return load_dh_parameters(raw_data, wrap_tags=True)
 
+def verify_rsa_key_size(obj, description):
+    size = get_rsa_key_size(obj)
+    if size and size > rsa_key_size_max:
+        raise ConfigError(f'{description} has an RSA key size of {size} bit, '\
+                          f'maximum supported is {rsa_key_size_max} bit!')
+
 def verify(pki):
     if not pki:
         return None
@@ -594,15 +624,19 @@ def verify(pki):
     if 'ca' in pki:
         for name, ca_conf in pki['ca'].items():
             if 'certificate' in ca_conf:
-                if not is_valid_ca_certificate(ca_conf['certificate']):
+                cert = is_valid_ca_certificate(ca_conf['certificate'])
+                if not cert:
                     raise ConfigError(f'Invalid certificate on CA certificate "{name}"')
+                verify_rsa_key_size(cert, f'CA certificate "{name}"')
 
             if 'private' in ca_conf and 'key' in ca_conf['private']:
                 private = ca_conf['private']
                 protected = 'password_protected' in private
 
-                if not is_valid_private_key(private['key'], protected):
+                key = is_valid_private_key(private['key'], protected)
+                if not key:
                     raise ConfigError(f'Invalid private key on CA certificate "{name}"')
+                verify_rsa_key_size(key, f'Private key on CA certificate "{name}"')
 
             if 'crl' in ca_conf:
                 ca_crls = ca_conf['crl']
@@ -616,15 +650,19 @@ def verify(pki):
     if 'certificate' in pki:
         for name, cert_conf in pki['certificate'].items():
             if 'certificate' in cert_conf:
-                if not is_valid_certificate(cert_conf['certificate']):
+                cert = is_valid_certificate(cert_conf['certificate'])
+                if not cert:
                     raise ConfigError(f'Invalid certificate on certificate "{name}"')
+                verify_rsa_key_size(cert, f'Certificate "{name}"')
 
             if 'private' in cert_conf and 'key' in cert_conf['private']:
                 private = cert_conf['private']
                 protected = 'password_protected' in private
 
-                if not is_valid_private_key(private['key'], protected):
+                key = is_valid_private_key(private['key'], protected)
+                if not key:
                     raise ConfigError(f'Invalid private key on certificate "{name}"')
+                verify_rsa_key_size(key, f'Private key on certificate "{name}"')
 
             if 'acme' in cert_conf:
                 if 'domain_name' not in cert_conf['acme']:
@@ -665,14 +703,18 @@ def verify(pki):
     if 'key_pair' in pki:
         for name, key_conf in pki['key_pair'].items():
             if 'public' in key_conf and 'key' in key_conf['public']:
-                if not is_valid_public_key(key_conf['public']['key']):
+                key = is_valid_public_key(key_conf['public']['key'])
+                if not key:
                     raise ConfigError(f'Invalid public key on key-pair "{name}"')
+                verify_rsa_key_size(key, f'Public key on key-pair "{name}"')
 
             if 'private' in key_conf and 'key' in key_conf['private']:
                 private = key_conf['private']
                 protected = 'password_protected' in private
-                if not is_valid_private_key(private['key'], protected):
+                key = is_valid_private_key(private['key'], protected)
+                if not key:
                     raise ConfigError(f'Invalid private key on key-pair "{name}"')
+                verify_rsa_key_size(key, f'Private key on key-pair "{name}"')
 
     if 'openssh' in pki:
         for name, key_conf in pki['openssh'].items():
@@ -716,22 +758,27 @@ def verify(pki):
                     if node_present:
                         continue
 
-                    search_dict = dict_search_args(pki['system'], *search['path'])
-                    if not search_dict:
-                        continue
+                    # The deleted item must not be used in the system config
+                    # or in any VRF config
+                    for prefix, system in search_configs(pki['system'], search):
+                        search_dict = dict_search_args(system, *search['path'])
+                        if not search_dict:
+                            continue
 
-                    for found_name, found_path in dict_search_recursive(search_dict, key):
-                        # Check if the name matches either by string compare, or being
-                        # part of a list
-                        if ((isinstance(found_name, str) and found_name == item_name) or
-                            (isinstance(found_name, list) and item_name in found_name)):
-                            # We do not support _ in CLI paths - this is only a convenience
-                            # as we mangle all - to _, now it's time to reverse this!
-                            path_str = ' '.join(search['path'] + found_path).replace('_','-')
-                            object = changed_key.replace('_','-')
-                            tmp = f'Embedded PKI {object} with name "{item_name}" is still '\
-                                  f'in use by CLI path "{path_str}"'
-                            raise ConfigError(tmp)
+                        for found_name, found_path in dict_search_recursive(search_dict, key):
+                            # Check if the name matches either by string compare, or being
+                            # part of a list
+                            if ((isinstance(found_name, str) and found_name == item_name) or
+                                (isinstance(found_name, list) and item_name in found_name)):
+                                # We do not support _ in CLI paths - this is only a convenience
+                                # as we mangle all - to _, now it's time to reverse this!
+                                cli_path = ' '.join(search['path'] + found_path).replace('_', '-')
+                                # Add "vrf name <vrf>" for a VRF config
+                                path_str = ' '.join(prefix + [cli_path])
+                                object = changed_key.replace('_','-')
+                                tmp = f'Embedded PKI {object} with name "{item_name}" is still '\
+                                      f'in use by CLI path "{path_str}"'
+                                raise ConfigError(tmp)
 
     return None
 

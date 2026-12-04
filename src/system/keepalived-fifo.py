@@ -39,7 +39,7 @@ logger.addHandler(logs_handler_syslog)
 logger.setLevel(logging.DEBUG)
 
 mdns_running_file = '/run/mdns_vrrp_active'
-mdns_update_command = '/usr/libexec/vyos/conf_mode/service_mdns_repeater.py'
+mdns_update_command = 'python3 /usr/libexec/vyos/conf_mode/service_mdns_repeater.py'
 
 # class for all operations
 class KeepalivedFifo:
@@ -175,10 +175,11 @@ class KeepalivedFifo:
                     # set new message flag to start processing
                     if queued:
                         self.message_event.set()
-            except Exception as err:
+            except BlockingIOError:
                 # ignore the "Resource temporarily unavailable" error
-                if err.errno != 11:
-                    logger.error(f'Error receiving message: {err}')
+                pass
+            except Exception as err:
+                logger.error(f'Error receiving message: {err}')
 
         logger.debug('Closing FIFO pipe')
         os.close(self.pipe_read)
