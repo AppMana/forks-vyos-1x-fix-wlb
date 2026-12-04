@@ -27,7 +27,7 @@ from vyos.configverify import verify_pki_openssh_key
 from vyos.defaults import config_files
 from vyos.defaults import SSH_DSA_DEPRECATION_WARNING
 from vyos.utils.process import call
-from vyos.utils.process import cmd
+from vyos.utils.process import cmdl
 from vyos.utils.process import rc_cmd
 from vyos.template import render
 from vyos import ConfigError
@@ -60,7 +60,7 @@ SSH_DSA_DEPRECATION_WARNING: str = f'{SSH_DSA_DEPRECATION_WARNING} '\
 def dsa_supported():
     # OpenSSH 10.0 removed DSA; only render and generate a DSA host key when
     # the installed OpenSSH still knows the key type
-    return 'ssh-dss' in cmd('ssh -Q key').split()
+    return 'ssh-dss' in cmdl(['ssh', '-Q', 'key']).split()
 
 
 def get_config(config=None):
