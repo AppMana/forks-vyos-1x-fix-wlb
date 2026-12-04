@@ -27,6 +27,7 @@ from vyos.configverify import verify_pki_openssh_key
 from vyos.defaults import config_files
 from vyos.defaults import SSH_DSA_DEPRECATION_WARNING
 from vyos.utils.process import call
+from vyos.utils.process import cmd
 from vyos.utils.process import rc_cmd
 from vyos.template import render
 from vyos import ConfigError
@@ -55,6 +56,12 @@ login_motd_dsa_warning = r'/run/motd.d/91-vyos-ssh-dsa-deprecation-warning'
 deprecated_algos = ['ssh-dss', 'ssh-dss-cert-v01@openssh.com']
 SSH_DSA_DEPRECATION_WARNING: str = f'{SSH_DSA_DEPRECATION_WARNING} '\
 'The following hostkey-algorithms are in use:'
+
+def dsa_supported():
+    # OpenSSH 10.0 removed DSA; only render and generate a DSA host key when
+    # the installed OpenSSH still knows the key type
+    return 'ssh-dss' in cmd('ssh -Q key').split()
+
 
 def get_config(config=None):
     if config:
@@ -96,6 +103,9 @@ def get_config(config=None):
         # accounts for the entire system.
         break
 
+    if dsa_supported():
+        ssh['dsa_hostkey'] = {}
+
     return ssh
 
 
@@ -129,7 +139,7 @@ def generate(ssh):
     if not os.path.isfile(key_rsa):
         syslog(LOG_INFO, 'SSH RSA host key not found, generating new key!')
         call(f'ssh-keygen -q -N "" -t rsa -f {key_rsa}')
-    if not os.path.isfile(key_dsa):
+    if 'dsa_hostkey' in ssh and not os.path.isfile(key_dsa):
         syslog(LOG_INFO, 'SSH DSA host key not found, generating new key!')
         call(f'ssh-keygen -q -N "" -t dsa -f {key_dsa}')
     if not os.path.isfile(key_ed25519):

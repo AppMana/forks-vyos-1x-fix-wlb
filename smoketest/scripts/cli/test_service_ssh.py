@@ -401,6 +401,32 @@ class TestServiceSSH(VyOSUnitTestSHIM.TestCase):
         for line in ssh_lines:
             self.assertIn(line, tmp_sshd_conf)
 
+    def test_ssh_post_quantum_key_exchange(self):
+        supported = cmdl(['ssh', '-Q', 'kex']).split()
+        kexes = [kex for kex in ['mlkem768x25519-sha256',
+                                 'sntrup761x25519-sha512@openssh.com']
+                 if kex in supported]
+        if not kexes:
+            self.skipTest('installed OpenSSH has no post-quantum key exchange')
+
+        for kex in kexes:
+            self.cli_set(base_path + ['key-exchange', kex])
+        self.cli_commit()
+
+        self.assertIn(f'KexAlgorithms {",".join(kexes)}', read_file(SSHD_CONF))
+        self.assertTrue(process_named_running(PROCESS_NAME))
+
+    def test_ssh_dsa_hostkey_follows_openssh_support(self):
+        self.cli_set(base_path)
+        self.cli_commit()
+
+        dsa_line = 'HostKey /etc/ssh/ssh_host_dsa_key'
+        if 'ssh-dss' in cmdl(['ssh', '-Q', 'key']).split():
+            self.assertIn(dsa_line, read_file(SSHD_CONF))
+        else:
+            self.assertNotIn(dsa_line, read_file(SSHD_CONF))
+        self.assertTrue(process_named_running(PROCESS_NAME))
+
     def test_ssh_pubkey_accepted_algorithm(self):
         algs = [
             'ssh-ed25519',
