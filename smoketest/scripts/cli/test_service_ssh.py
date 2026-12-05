@@ -155,7 +155,8 @@ class TestServiceSSH(VyOSUnitTestSHIM.TestCase):
         self.cli_commit()
 
         self.assertTrue(os.path.isfile(key_rsa))
-        self.assertTrue(os.path.isfile(key_dsa))
+        if 'ssh-dss' in cmdl(['ssh', '-Q', 'key']).split():
+            self.assertTrue(os.path.isfile(key_dsa))
         self.assertTrue(os.path.isfile(key_ed25519))
 
         # Established SSH connections remains running after service is stopped.
