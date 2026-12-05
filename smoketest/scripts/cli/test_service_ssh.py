@@ -439,6 +439,8 @@ class TestServiceSSH(VyOSUnitTestSHIM.TestCase):
             'rsa-sha2-256',
             'rsa-sha2-512',
         ]
+        supported = cmdl(['ssh', '-Q', 'PubkeyAcceptedAlgorithms']).split()
+        algs = [alg for alg in algs if alg in supported]
 
         expected = 'PubkeyAcceptedAlgorithms '
         for alg in algs:
