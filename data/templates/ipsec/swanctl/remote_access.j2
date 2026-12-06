@@ -16,7 +16,12 @@
         local_addrs = {{ rw_conf.local_address if rw_conf.local_address is not vyos_defined('any') else '%any' }} # dhcp:{{ rw_conf.dhcp_interface if rw_conf.dhcp_interface is vyos_defined else 'no' }}
         proposals = {{ ike_group[rw_conf.ike_group] | get_ike_cipher | join(',') }}
         version = {{ ike.key_exchange[4:] if ike.key_exchange is vyos_defined else "0" }}
+{# Many clients send their certificate only in reply to a certificate request #}
+{% if rw_conf.authentication.client_mode is vyos_defined('x509') %}
+        send_certreq = yes
+{% else %}
         send_certreq = no
+{% endif %}
 {% if rw_conf.authentication.always_send_cert is vyos_defined %}
         send_cert = always
 {% endif %}
